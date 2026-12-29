@@ -173,28 +173,38 @@ async def judge_run(
 	content: list[UserContent] = [text]
 	for i, shot in enumerate(shots, 1):
 		content += [f'Screenshot {i} of {len(shots)}, oldest first.', shot]
-	with capture_run_messages() as messages:
-		try:
-			async with asyncio.timeout(JUDGE_TIMEOUT_S):
-				try:
-					run = await judge.run(content if shots else text)  # text alone: as before, without images
-				except ModelHTTPError as e:  # a text-only model rejects the images: judge the trace alone
-					if not (
-						shots
-						and 400 <= e.status_code < 500
-						and e.status_code != 429
-						and 'image' in f'{e.message} {e.body}'.lower()
-					):
-						# a 429's body names its x-ratelimit-limit-input-images header: a rate limit, not images rejected
-						raise
-					logger.info(f'The model rejected the screenshots ({e.status_code}): judging the run from the text alone')
-					run = await judge.run(text)
-		except Exception as e:  # a provider error, an answer that does not fit the schema, the timeout
-			# the class and HTTP status only: a provider's message can quote what it was sent
-			status = getattr(e, 'status_code', None)
-			logger.warning(f'The judge failed ({type(e).__name__}{f" {status}" if status else ""}), result.judgement is None')
-			return None, list(messages)
-	return Judgement.model_validate(redact(run.output.model_dump(), secrets)), run.all_messages()
+	messages: list[ModelMessage] = []
+
+	async def run_attempt(content: str | list[UserContent]):
+		# capture_run_messages records only the first run in a context. Give the
+		# text fallback its own context, including when its output fails validation.
+		with capture_run_messages() as attempt_messages:
+			try:
+				run = await judge.run(content)
+			except BaseException:
+				messages.extend(attempt_messages)
+				raise
+			messages.extend(run.all_messages())
+			return run
+
+	try:
+		async with asyncio.timeout(JUDGE_TIMEOUT_S):
+			try:
+				run = await run_attempt(content if shots else text)  # text alone: as before, without images
+			except ModelHTTPError as e:  # a text-only model rejects the images: judge the trace alone
+				if not (
+					shots and 400 <= e.status_code < 500 and e.status_code != 429 and 'image' in f'{e.message} {e.body}'.lower()
+				):
+					# a 429's body names its x-ratelimit-limit-input-images header: a rate limit, not images rejected
+					raise
+				logger.info(f'The model rejected the screenshots ({e.status_code}): judging the run from the text alone')
+				run = await run_attempt(text)
+	except Exception as e:  # a provider error, an answer that does not fit the schema, the timeout
+		# the class and HTTP status only: a provider's message can quote what it was sent
+		status = getattr(e, 'status_code', None)
+		logger.warning(f'The judge failed ({type(e).__name__}{f" {status}" if status else ""}), result.judgement is None')
+		return None, messages
+	return Judgement.model_validate(redact(run.output.model_dump(), secrets)), messages
 
 
 # The run's own settings for the judge's turn: OpenAI reasoning models put the reasoning effort at the start of the prompt

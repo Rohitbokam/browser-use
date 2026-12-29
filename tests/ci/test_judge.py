@@ -364,3 +364,40 @@ def test_a_hidden_tab_is_not_captured(monkeypatch):
 	monkeypatch.setattr(browser_module, '_daemon_request', daemon)
 	assert Browser(local=True)._screenshot(10) is None
 	assert asked == ['Runtime.evaluate']  # never activated, never captured
+
+
+@pytest.mark.parametrize('with_image', [False, True])
+@pytest.mark.parametrize('valid_verdict', [False, True])
+async def test_text_fallback_accounts_for_reported_usage(with_image, valid_verdict):
+	from types import SimpleNamespace
+
+	from pydantic_ai import BinaryContent
+	from pydantic_ai.exceptions import ModelHTTPError
+	from pydantic_ai.messages import ModelResponse, ToolCallPart
+	from pydantic_ai.models.function import FunctionModel
+	from pydantic_ai.usage import RequestUsage
+
+	from browser_use.agent.judge import judge_run
+	from browser_use.agent.loop import usage_and_cost
+
+	requests = []
+
+	def reply(messages, info):
+		content = messages[-1].parts[-1].content
+		requests.append(type(content).__name__)
+		if isinstance(content, list):
+			raise ModelHTTPError(400, 'text-only', {'error': 'image input unsupported'})
+		return ModelResponse(
+			parts=[ToolCallPart('final_result', VERDICT if valid_verdict else {'success': 'maybe'})],
+			usage=RequestUsage(input_tokens=41, output_tokens=6),
+			provider_details={'browser_use': {'charge_usd': '0.02'}},
+		)
+
+	result = AgentHistoryList('completed', 'ok', 'ok', 1, 1.0, {}, None, None, None, [], True)
+	model = SimpleNamespace(model=FunctionModel(reply), model_settings={})
+	final = BinaryContent(b'page', media_type='image/jpeg') if with_image else None
+	verdict, messages = await judge_run(model, 'test', result, None, {}, final)
+	usage, cost = usage_and_cost(messages, 'browser-use:test')
+	assert requests == (['list', 'str'] if with_image else ['str'])
+	assert (verdict is not None) is valid_verdict
+	assert (usage['requests'], usage['input'], usage['output'], cost) == (1, 41, 6, 0.02)
